@@ -36,6 +36,29 @@
             font-size:12px; font-weight:600; color:#fff8dc; }
   .region:hover { background:rgba(255,211,77,.28); }
   .region.sel { border-color:#ff7b2e; background:rgba(255,123,46,.25); }
+  .region .miss { display:inline-block; margin-left:6px; padding:0 6px;
+                  border-radius:9px; background:rgba(255,93,93,.85);
+                  color:#2a0d0d; font-size:11px; font-weight:700; }
+  .seam { position:absolute; left:0; right:0; top:50%; height:0;
+          border-top:2px dashed #7fd0ff; pointer-events:none; z-index:5; }
+  .seam span { position:absolute; right:6px; top:-20px; font-size:11px;
+               color:#7fd0ff; background:rgba(15,23,32,.8); padding:1px 7px;
+               border-radius:8px; }
+  .shard-card { border:1px solid var(--line); border-radius:8px;
+                padding:10px; margin-bottom:10px; background:#121c2b; }
+  .shard-card.locked { border-color:var(--urgent); }
+  .shard-card .sh-head { display:flex; justify-content:space-between;
+                         align-items:center; gap:8px; }
+  .shard-card img { width:100%; max-height:120px; object-fit:cover;
+                    border-radius:6px; margin-top:8px; background:#0b1320; }
+  .st-missing { color:var(--urgent); font-weight:700; }
+  .st-received { color:#e8c468; }
+  .st-locked { color:var(--run); }
+  input[type=file] { width:100%; font-size:12px; color:var(--muted); }
+  .sh-actions { display:flex; gap:8px; margin-top:8px; align-items:center; }
+  .sh-actions button { flex:1; }
+  a.sample { color:#7fd0ff; font-size:12px; text-decoration:none; white-space:nowrap; }
+  a.sample:hover { text-decoration:underline; }
   form { margin-top:12px; display:flex; flex-direction:column; gap:8px; }
   select,button { font:inherit; border-radius:7px; border:1px solid var(--line);
                   background:#0f1a28; color:var(--txt); padding:8px 10px; }
@@ -86,7 +109,7 @@
   <h1>🛩️ 航片出图调度台</h1>
   <span id="workerBadge" class="badge">工作器：空闲</span>
   <span class="badge" id="nextOrder">下一开工序号：1</span>
-  <span class="muted">单工作器 · 同区域共享裁切/校色 · 加急沿依赖传播 · 每 1.5s 自动刷新</span>
+  <span class="muted">单工作器 · 底图按高度中点分上/下半幅分片上传 · 缺片不派工 · 开工后锁片不可换 · 每 1.5s 自动刷新</span>
   <span style="flex:1"></span>
   <button class="urgent" onclick="resetAll()">重置演示数据</button>
 </header>
@@ -98,7 +121,12 @@
       <h2>航片与作业区域（点击选区域）</h2>
       <div class="map-wrap">
         <img id="baseMap" src="/api/base-image" alt="航片底图">
-        <div id="regionList" class="overlay"></div>
+        <div id="regionList" class="overlay">
+          <div class="seam"><span>高度中点接缝 y=<span id="seamY">50%</span></span></div>
+        </div>
+      </div>
+      <div class="legend">
+        <span>蓝虚线=分片接缝</span><span>红标=该区域尚缺半幅</span>
       </div>
       <form onsubmit="submitJob(event)">
         <label class="muted">当前区域</label>
@@ -117,6 +145,21 @@
           <button class="primary" type="submit">提交工单</button>
         </div>
       </form>
+    </div>
+
+    <div class="panel" style="margin-top:14px">
+      <h2>半幅分片上传（沿高度中点切分，缺片区域不派工）</h2>
+      <div class="muted" style="margin-bottom:8px">
+        首道使用某片的裁切一开工即锁片，之后即使撤单也不能换片；验图失败或锁片换片都会保留已收的图。
+      </div>
+      <div id="shardBox"></div>
+      <div style="margin-top:8px">
+        <h2 style="margin-top:6px">各区域所需/尚缺分片</h2>
+        <table>
+          <thead><tr><th>区域</th><th>需要</th><th>尚缺</th></tr></thead>
+          <tbody id="regionShardBody"></tbody>
+        </table>
+      </div>
     </div>
   </div>
 
@@ -182,9 +225,84 @@ async function cancelJob(id) {
 }
 
 async function resetAll() {
-  if (!confirm("清空所有工单和工序？")) return;
+  if (!confirm("清空所有工单和工序？已上传的半幅会保留，但锁定解除、可以换片。")) return;
   await api("/api/reset", {method:"POST"});
   refresh();
+}
+
+async function uploadShard(sid, input) {
+  const file = input.files && input.files[0];
+  if (!file) return;
+  const buf = await file.arrayBuffer();
+  const r = await fetch(`/api/shards/${sid}`, {
+    method:"PUT",
+    headers:{"Content-Type":"image/jpeg"},
+    body: buf,
+  });
+  if (!r.ok) {
+    const d = await r.json().catch(()=>({detail:r.statusText}));
+    alert(d.detail || "上传失败");
+  }
+  input.value = "";
+  refresh();
+}
+
+function shardStatus(sh) {
+  if (sh.locked) return {cls:"st-locked", text:`已锁片（裁切 ${sh.locked_by_op} 开工，不可换）`};
+  if (sh.received) return {cls:"st-received", text:"已收片（未开工，可换片）"};
+  return {cls:"st-missing", text:"缺片"};
+}
+
+function renderShards() {
+  const box = document.getElementById("shardBox");
+  box.innerHTML = "";
+  state.shards.forEach(sh => {
+    const st = shardStatus(sh);
+    const card = document.createElement("div");
+    card.className = "shard-card" + (sh.locked ? " locked" : "");
+    const preview = sh.received
+      ? `<img src="/api/shards/${sh.id}/content?t=${sh.received_at || 0}" alt="${sh.name}">`
+      : `<div class="muted" style="margin-top:8px; padding:26px 0; text-align:center; border:1px dashed var(--line); border-radius:6px">尚未上传</div>`;
+    card.innerHTML = `
+      <div class="sh-head">
+        <strong>${sh.name}（${sh.id}）</strong>
+        <span class="${st.cls}">${st.text}</span>
+      </div>
+      <div class="meta muted" style="margin-top:4px">
+        应有尺寸 ${sh.width}×${sh.height}px · 原底图 y 偏移 ${sh.y_offset}
+        ${sh.message ? " · " + sh.message : ""}
+      </div>
+      ${preview}
+      <div class="sh-actions">
+        <input type="file" accept="image/jpeg,.jpg,.jpeg"
+               onchange="uploadShard('${sh.id}', this)"
+               ${sh.locked ? "disabled" : ""}>
+        <a class="sample" href="/api/shards/${sh.id}/sample">下载样片</a>
+      </div>`;
+    box.appendChild(card);
+  });
+}
+
+function renderRegionShards() {
+  const tb = document.getElementById("regionShardBody");
+  tb.innerHTML = "";
+  state.regions.forEach(r => {
+    const need = r.required_shards
+      .map(sid => state.shards.find(s => s.id === sid).name).join("、");
+    const missing = (r.missing_shards || []).map(
+      sid => state.shards.find(s => s.id === sid).name);
+    const tr = document.createElement("tr");
+    tr.innerHTML = `
+      <td>${r.id.toUpperCase()} ${r.name}</td>
+      <td>${need}</td>
+      <td class="${missing.length ? "st-missing" : "st-done"}">
+        ${missing.length ? missing.join("、") : "已齐，可派工"}</td>`;
+    tb.appendChild(tr);
+  });
+  if (state.base) {
+    document.getElementById("seamY").textContent =
+      (state.base.seam_y / state.base.height * 100).toFixed(1) + "%";
+  }
 }
 
 function pickRegion(rid) {
@@ -197,10 +315,13 @@ function renderRegions() {
   const list = document.getElementById("regionList");
   const cur = sel.value || (state.regions[0] && state.regions[0].id);
   sel.innerHTML = "";
-  list.innerHTML = "";
+  list.innerHTML =
+    '<div class="seam"><span>高度中点接缝 y=<span id="seamY">50%</span></span></div>';
   state.regions.forEach(r => {
     const o = document.createElement("option");
-    o.value = r.id; o.textContent = `${r.name}（${r.id}）`;
+    const missCnt = (r.missing_shards || []).length;
+    o.value = r.id;
+    o.textContent = `${r.name}（${r.id}）${missCnt ? ` · 缺 ${missCnt} 片` : " · 分片已齐"}`;
     sel.appendChild(o);
   });
   sel.value = cur;
@@ -209,7 +330,10 @@ function renderRegions() {
     const d = document.createElement("div");
     d.className = "region" + (sel.value === r.id ? " sel" : "");
     d.style.cssText = `left:${x0*100}%;top:${y0*100}%;width:${(x1-x0)*100}%;height:${(y1-y0)*100}%`;
-    d.textContent = r.id.toUpperCase();
+    const missNames = (r.missing_shards || []).map(
+      sid => state.shards.find(s => s.id === sid).name);
+    d.innerHTML = `${r.id.toUpperCase()}` +
+      (missNames.length ? `<span class="miss">缺：${missNames.join("、")}</span>` : "");
     d.onclick = () => pickRegion(r.id);
     list.appendChild(d);
   });
@@ -267,7 +391,9 @@ function renderOps() {
         <span class="st-${op.status}">${ST_CN[op.status]||op.status}</span>
       </div>
       <div class="meta">工序 ${op.id}${op.deps.length ? " · 依赖 "+op.deps.join(", ") : ""}${
-        op.message ? " · "+op.message : ""}</div>`;
+        op.message ? " · "+op.message : ""}
+        ${op.kind === "crop" ? " · 需 "+(region.required_shards||[]).map(
+          sid => state.shards.find(s=>s.id===sid).name).join("、") : ""}</div>`;
     box.appendChild(card);
   });
 }
@@ -292,6 +418,8 @@ async function refresh() {
   document.getElementById("nextOrder").textContent =
     `下一开工序号：${state.next_start_order}`;
   renderRegions();
+  renderShards();
+  renderRegionShards();
   renderJobs();
   renderOps();
   renderEvents();

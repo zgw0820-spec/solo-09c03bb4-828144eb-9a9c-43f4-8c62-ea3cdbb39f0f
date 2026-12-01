@@ -1,12 +1,19 @@
-"""Pillow 实际加工：底图生成、裁切、校色、出图。"""
+"""Pillow 实际加工：底图生成、半幅分片、裁切、校色、出图。"""
 from __future__ import annotations
 
+import io
 import os
 import random
 
 from PIL import Image, ImageEnhance, ImageFilter, ImageDraw
 
 from . import config
+
+# 分片标识：上半幅 / 下半幅
+SHARD_TOP = "top"
+SHARD_BOTTOM = "bottom"
+SHARD_IDS = (SHARD_TOP, SHARD_BOTTOM)
+SHARD_NAMES = {SHARD_TOP: "上半幅", SHARD_BOTTOM: "下半幅"}
 
 
 def ensure_base_image(path: str = config.BASE_IMAGE_PATH,
@@ -88,15 +95,117 @@ def _region_pixels(region_box: tuple[float, float, float, float],
     return x0, y0, x1, y1
 
 
-def crop_region(base_path: str, region_box: tuple[float, float, float, float],
-                out_path: str) -> str:
-    """工序 1：按区域裁切航片。"""
-    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+# ================= 分片模式 ================================================
+def shard_geometry(base_width: int, base_height: int) -> dict:
+    """按内置底图尺寸沿高度中点切分，返回两片的像素几何。
+
+    高度为奇数时下半幅多一行（与 ``Image.crop((0, split, w, h))`` 一致），
+    两片高度之和恰好等于底图高度。
+    """
+    split = base_height // 2
+    return {
+        SHARD_TOP: {"box": (0, 0, base_width, split),
+                    "size": (base_width, split), "y_offset": 0},
+        SHARD_BOTTOM: {"box": (0, split, base_width, base_height),
+                       "size": (base_width, base_height - split),
+                       "y_offset": split},
+    }
+
+
+def split_base_image(base_path: str = config.BASE_IMAGE_PATH,
+                     out_paths: dict | None = None) -> dict[str, str]:
+    """把内置底图按高度中点切成上、下半幅 JPEG（样片），已存在则跳过。"""
+    out_paths = out_paths or config.SHARD_SAMPLE_PATHS
+    geom = shard_geometry(config.BASE_WIDTH, config.BASE_HEIGHT)
+    written: dict[str, str] = {}
     with Image.open(base_path) as im:
         im.load()
-        box = _region_pixels(region_box, im.size)
-        cropped = im.crop(box)
+        for sid in SHARD_IDS:
+            path = out_paths[sid]
+            if os.path.exists(path):
+                written[sid] = path
+                continue
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            piece = im.crop(geom[sid]["box"])
+            piece.save(path, "JPEG", quality=92)
+            written[sid] = path
+    return written
+
+
+def required_shards(region_box: tuple[float, float, float, float],
+                    base_height: int) -> list[str]:
+    """区域按原裁切坐标需要哪些半幅（跨接缝则两片都要）。"""
+    split = base_height // 2
+    _, y0, _, y1 = _region_pixels(region_box, (1, base_height))
+    needed: list[str] = []
+    if y0 < split:
+        needed.append(SHARD_TOP)
+    if y1 > split:
+        needed.append(SHARD_BOTTOM)
+    return needed
+
+
+def validate_shard(data: bytes, sid: str) -> None:
+    """验图：必须是 Pillow 能打开的 JPEG，且像素尺寸等于该半幅的应有尺寸。"""
+    try:
+        im = Image.open(io.BytesIO(data))
+        im.load()
+    except Exception as exc:  # 无法解码：统一成 ValueError，由 API 映射为 400
+        raise ValueError(
+            f"{SHARD_NAMES[sid]}不是可识别的图片文件：{exc}") from exc
+    with im:
+        if im.format != "JPEG":
+            raise ValueError(f"{SHARD_NAMES[sid]}必须是 JPEG 图片"
+                             f"（实际格式 {im.format}）")
+        expected = shard_geometry(
+            config.BASE_WIDTH, config.BASE_HEIGHT)[sid]["size"]
+        if im.size != expected:
+            raise ValueError(
+                f"{SHARD_NAMES[sid]}尺寸应为 {expected[0]}×{expected[1]}，"
+                f"实际上传为 {im.size[0]}×{im.size[1]}")
+
+
+def crop_region_from_shards(
+        shard_paths: dict[str, str],
+        region_box: tuple[float, float, float, float],
+        out_path: str) -> str:
+    """工序 1（分片模式）：按原裁切坐标从所需半幅取像素拼成区域裁切图。
+
+    - 区域完全落在某半幅：直接按原坐标（下半幅减去接缝偏移）裁切；
+    - 跨接缝：分别从两片取像素后按原坐标上下拼接，接缝处像素不重不漏。
+    """
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    geom = shard_geometry(config.BASE_WIDTH, config.BASE_HEIGHT)
+    x0, y0, x1, y1 = _region_pixels(
+        region_box, (config.BASE_WIDTH, config.BASE_HEIGHT))
+    split = config.BASE_HEIGHT // 2
+    pieces: list[Image.Image] = []
+    try:
+        if y0 < split:
+            with Image.open(shard_paths[SHARD_TOP]) as top:
+                top.load()
+                # copy 在 with 内完成，退出后裁片文件句柄关闭也不影响
+                pieces.append(
+                    top.crop((x0, y0, x1, min(y1, split))).copy())
+        if y1 > split:
+            off = geom[SHARD_BOTTOM]["y_offset"]
+            with Image.open(shard_paths[SHARD_BOTTOM]) as bottom:
+                bottom.load()
+                pieces.append(
+                    bottom.crop(
+                        (x0, max(y0, split) - off, x1, y1 - off)).copy())
+        if len(pieces) == 1:
+            cropped = pieces[0]
+        else:
+            cropped = Image.new("RGB", (x1 - x0, y1 - y0))
+            cropped.paste(pieces[0], (0, 0))
+            cropped.paste(pieces[1], (0, pieces[0].height))
         cropped.save(out_path, "JPEG", quality=92)
+    finally:
+        for p in pieces:
+            p.close()
+        if "cropped" in locals():
+            cropped.close()
     return out_path
 
 

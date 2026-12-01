@@ -44,8 +44,17 @@ class Worker(threading.Thread):
 
         region = self.state.regions[op.region_id]
         if op.kind == OpKind.CROP:
+            # 分片模式：按原裁切坐标从所需半幅取像素（跨接缝则两片拼接）
+            shard_paths = {}
+            for sid in region.required_shards:
+                shard = self.state.shards[sid]
+                path = config.SHARD_UPLOAD_PATHS[sid]
+                if not shard.received or not os.path.exists(path):
+                    raise RuntimeError(
+                        f"裁切缺少半幅 {imaging.SHARD_NAMES.get(sid, sid)}")
+                shard_paths[sid] = path
             out = os.path.join(config.OUTPUT_DIR, op.id, "crop.jpg")
-            imaging.crop_region(config.BASE_IMAGE_PATH, region.box, out)
+            imaging.crop_region_from_shards(shard_paths, region.box, out)
             return out
 
         if op.kind == OpKind.COLOR:

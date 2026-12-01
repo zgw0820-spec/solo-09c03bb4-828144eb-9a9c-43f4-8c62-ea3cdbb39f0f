@@ -10,6 +10,9 @@ def sch():
     state = StateStore()
     s = Scheduler(state)
     s.init_regions()
+    # 本文件聚焦原有调度逻辑：默认两片都已验图落盘，分片门控恒通过
+    for shard in state.shards.values():
+        shard.received = True
     return s
 
 

@@ -12,8 +12,9 @@ from dataclasses import dataclass, field
 
 from .models import (
     ACTIVE_JOB_STATUSES, FINAL_JOB_STATUSES, Job, JobStatus, Op, OpKind,
-    OpStatus, Priority, Region, next_id,
+    OpStatus, Priority, Region, ShardState, next_id,
 )
+from . import config, imaging
 
 
 # 内置区域（归一化坐标 x0,y0,x1,y1）
@@ -44,6 +45,8 @@ class StateStore:
     regions: dict[str, Region] = field(default_factory=dict)
     ops: dict[str, Op] = field(default_factory=dict)
     jobs: dict[str, Job] = field(default_factory=dict)
+    # 分片模式：上、下半幅的接收/锁定状态（sid -> ShardState）
+    shards: dict[str, ShardState] = field(default_factory=dict)
     events: deque[Event] = field(default_factory=lambda: deque(maxlen=300))
     event_seq: int = 0
     start_counter: int = 0
@@ -70,12 +73,29 @@ class Scheduler:
         with self.state.lock:
             if self.state.regions:
                 return
+            geom = imaging.shard_geometry(
+                config.BASE_WIDTH, config.BASE_HEIGHT)
+            for sid in imaging.SHARD_IDS:
+                g = geom[sid]
+                self.state.shards[sid] = ShardState(
+                    id=sid, name=imaging.SHARD_NAMES[sid],
+                    width=g["size"][0], height=g["size"][1],
+                    y_offset=g["y_offset"])
             for rid, name, box in DEFAULT_REGIONS:
-                self.state.regions[rid] = Region(rid, name, box)
-            self.state.log("底图与 4 个作业区域已就绪")
+                region = Region(
+                    rid, name, box,
+                    required_shards=imaging.required_shards(
+                        box, config.BASE_HEIGHT))
+                self.state.regions[rid] = region
+            self.state.log(
+                "底图与 4 个作业区域已就绪；分片模式：底图沿高度中点切成"
+                "上、下半幅，网页分片上传，缺片区域不派工")
 
     def reset(self) -> None:
-        """测试用：清空工单与工序（仅在工作器空闲时允许）。"""
+        """测试用：清空工单与工序（仅在工作器空闲时允许）。
+
+        已上传的半幅文件保留在卷中，但锁定状态全部解除、可重新换片。
+        """
         with self.state.lock:
             assert self.state.running_op_id is None, "有工序在运行，不能重置"
             self.state.ops.clear()
@@ -87,8 +107,13 @@ class Scheduler:
             for r in self.state.regions.values():
                 r.crop_op_id = None
                 r.color_op_id = None
+            for shard in self.state.shards.values():
+                shard.locked = False
+                shard.locked_mono = None
+                shard.locked_by_op = None
+                shard.message = ""
             self.state.reset_count += 1
-            self.state.log("调度状态已重置")
+            self.state.log("调度状态已重置（半幅分片保留，锁定已解除，可换片）")
             self.state.notify()
 
     # ================= 依赖图 / 加急传播 ================================
@@ -127,22 +152,48 @@ class Scheduler:
                 op.urgent = oid in urgent_ids
 
     # ================= 就绪判定 =========================================
+    def _shard_gate(self, op: Op) -> tuple[bool, list[str]]:
+        """分片门控：裁切工序要求区域所需的半幅全部验图落盘。"""
+        if op.kind != OpKind.CROP:
+            return True, []
+        region = self.state.regions.get(op.region_id)
+        if region is None:
+            return True, []
+        missing = [sid for sid in region.required_shards
+                   if not self.state.shards[sid].received]
+        return not missing, missing
+
     def refresh_readiness(self) -> None:
-        """前置产物齐全（依赖工序全部 DONE）才算就绪；记录就绪时刻。
+        """前置产物齐全（依赖工序全部 DONE）且分片收齐才算就绪；记录就绪时刻。
 
         ready_mono 只在首次就绪时写入，保证同级 FIFO 按“就绪先后”。
+        分片被撤/换导致条件不再满足时，未开工的 READY 裁切退回 PENDING。
         """
         now = time.monotonic()
         for op in self.state.ops.values():
-            if op.status != OpStatus.PENDING:
+            if op.status not in (OpStatus.PENDING, OpStatus.READY):
                 continue
-            # 无前置（裁切）或依赖工序全部 DONE，即前置产物齐全
-            if all(self.state.ops[d].status == OpStatus.DONE
-                   for d in op.deps if d in self.state.ops) and \
-                    all(d in self.state.ops for d in op.deps):
-                op.status = OpStatus.READY
-                if op.ready_mono is None:
-                    op.ready_mono = now
+            deps_done = all(
+                d in self.state.ops
+                and self.state.ops[d].status == OpStatus.DONE
+                for d in op.deps)
+            shards_ok, missing = self._shard_gate(op)
+            if deps_done and shards_ok:
+                if op.status == OpStatus.PENDING:
+                    op.status = OpStatus.READY
+                    if op.ready_mono is None:
+                        op.ready_mono = now
+                if op.message.startswith("等待半幅"):
+                    op.message = ""
+            else:
+                # 条件不满足（典型：撤片）：未开工的 READY 退回 PENDING
+                if op.status == OpStatus.READY:
+                    op.status = OpStatus.PENDING
+                    op.ready_mono = None
+                if not shards_ok and op.kind == OpKind.CROP:
+                    names = "、".join(
+                        self.state.shards[sid].name for sid in missing)
+                    op.message = f"等待半幅：{names}"
 
     def _reap_orphans(self) -> None:
         """撤单后重排：无人需要且未开工的工序标记 SKIPPED。
@@ -288,6 +339,21 @@ class Scheduler:
             op.started_mono = time.monotonic()
             op.start_order = self.state.start_counter
             self.state.running_op_id = op.id
+            # 分片模式：裁切开工即锁定它使用的每一片；开工后即使撤单也不能换片
+            if op.kind == OpKind.CROP:
+                region = self.state.regions[op.region_id]
+                now_locked = []
+                for sid in region.required_shards:
+                    shard = self.state.shards[sid]
+                    if not shard.locked:
+                        shard.locked = True
+                        shard.locked_mono = op.started_mono
+                        shard.locked_by_op = op.id
+                        now_locked.append(shard.name)
+                if now_locked:
+                    self.state.log(
+                        f"裁切 {op.id} 开工，锁定半幅：{'、'.join(now_locked)}"
+                        f"（开工后不可换片，撤单也不行）")
             if op.kind == OpKind.DELIVER:
                 job = self.state.jobs.get(op.job_id or "")
                 if job and job.status == JobStatus.QUEUED:
@@ -353,9 +419,20 @@ class Scheduler:
             if self.state.running_op_id:
                 running_order = self.state.ops[
                     self.state.running_op_id].start_order
+            regions = []
+            for r in self.state.regions.values():
+                d = r.to_dict()
+                d["missing_shards"] = [
+                    sid for sid in r.required_shards
+                    if not self.state.shards[sid].received]
+                regions.append(d)
             return {
-                "regions": [r.to_dict()
-                            for r in self.state.regions.values()],
+                "regions": regions,
+                "shards": [self.state.shards[sid].to_dict()
+                           for sid in imaging.SHARD_IDS],
+                "base": {"width": config.BASE_WIDTH,
+                         "height": config.BASE_HEIGHT,
+                         "seam_y": config.BASE_HEIGHT // 2},
                 "jobs": [j.to_dict() for j in self.state.jobs.values()],
                 "ops": sorted(
                     (op.to_dict() for op in self.state.ops.values()),

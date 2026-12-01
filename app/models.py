@@ -115,6 +115,8 @@ class Region:
     name: str
     # 相对航片的归一化坐标 (x0, y0, x1, y1)
     box: tuple[float, float, float, float]
+    # 分片模式下该区域按原裁切坐标所需的半幅（top / bottom）
+    required_shards: list[str] = field(default_factory=list)
     crop_op_id: Optional[str] = None
     color_op_id: Optional[str] = None
 
@@ -123,6 +125,38 @@ class Region:
             "id": self.id,
             "name": self.name,
             "box": list(self.box),
+            "required_shards": list(self.required_shards),
             "crop_op_id": self.crop_op_id,
             "color_op_id": self.color_op_id,
+        }
+
+
+@dataclass
+class ShardState:
+    """半幅分片的上传/锁定状态（文件路径在 config 中固定）。"""
+    id: str                                  # top / bottom
+    name: str                                # 上半幅 / 下半幅
+    width: int
+    height: int
+    y_offset: int                            # 该片首行在原底图中的 y 坐标
+    received: bool = False                   # 是否已验图落盘
+    locked: bool = False                     # 首道使用该片的裁切开工后置位
+    received_mono: Optional[float] = None
+    locked_mono: Optional[float] = None
+    locked_by_op: Optional[str] = None       # 锁定该片的裁切工序
+    message: str = ""
+
+    def to_dict(self) -> dict:
+        return {
+            "id": self.id,
+            "name": self.name,
+            "width": self.width,
+            "height": self.height,
+            "y_offset": self.y_offset,
+            "received": self.received,
+            "locked": self.locked,
+            "received_at": self.received_mono,
+            "locked_at": self.locked_mono,
+            "locked_by_op": self.locked_by_op,
+            "message": self.message,
         }

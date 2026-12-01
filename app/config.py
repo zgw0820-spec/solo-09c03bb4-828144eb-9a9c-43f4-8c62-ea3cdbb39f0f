@@ -5,6 +5,20 @@ DATA_DIR = os.getenv("DATA_DIR", os.path.join(os.getcwd(), "data"))
 BASE_IMAGE_PATH = os.path.join(DATA_DIR, "base.jpg")
 OUTPUT_DIR = os.path.join(DATA_DIR, "outputs")
 
+# 分片模式：底图沿高度中点切成上、下半幅，由网页分别上传
+SHARD_DIR = os.path.join(DATA_DIR, "shards")
+SHARD_UPLOAD_PATHS = {
+    "top": os.path.join(SHARD_DIR, "top.jpg"),
+    "bottom": os.path.join(SHARD_DIR, "bottom.jpg"),
+}
+# 启动时按内置底图自动切出的样片，供网页下载后再上传演示
+SHARD_SAMPLE_PATHS = {
+    "top": os.path.join(SHARD_DIR, "sample_top.jpg"),
+    "bottom": os.path.join(SHARD_DIR, "sample_bottom.jpg"),
+}
+# 单片上传体积上限（字节）
+SHARD_MAX_BYTES = int(os.getenv("SHARD_MAX_BYTES", str(20 * 1024 * 1024)))
+
 BASE_WIDTH = int(os.getenv("BASE_WIDTH", "1600"))
 BASE_HEIGHT = int(os.getenv("BASE_HEIGHT", "1000"))
 BASE_SEED = int(os.getenv("BASE_SEED", "20261201"))
